@@ -7,6 +7,12 @@
 (define-constant err-expired (err u105))
 (define-constant err-invalid-amount (err u106))
 
+(define-constant err-sla-violation (err u107))
+(define-constant err-already-reported (err u108))
+
+(define-data-var sla-uptime-threshold uint u95)
+(define-data-var sla-refund-percentage uint u50)
+
 (define-data-var min-access-fee uint u1000000)
 (define-data-var max-access-duration uint u144)
 
@@ -198,4 +204,101 @@
       err-not-found
     )
   )
+)
+
+(define-map node-performance
+  { node-id: principal }
+  {
+    total-uptime-reports: uint,
+    successful-connections: uint,
+    failed-connections: uint,
+    last-heartbeat: uint,
+    sla-violations: uint
+  }
+)
+
+(define-map user-reports
+  { user: principal, node-id: principal, report-block: uint }
+  { issue-type: uint }
+)
+
+(define-public (node-heartbeat)
+  (let ((performance-data (default-to 
+    { total-uptime-reports: u0, successful-connections: u0, failed-connections: u0, last-heartbeat: u0, sla-violations: u0 }
+    (map-get? node-performance { node-id: tx-sender }))))
+    (asserts! (is-some (map-get? vpn-nodes { node-id: tx-sender })) err-not-found)
+    (map-set node-performance
+      { node-id: tx-sender }
+      (merge performance-data {
+        total-uptime-reports: (+ (get total-uptime-reports performance-data) u1),
+        last-heartbeat: stacks-block-height
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-public (report-connection-result (node-id principal) (success bool))
+  (let (
+    (access-data (unwrap! (map-get? user-access { user: tx-sender, node-id: node-id }) err-unauthorized))
+    (performance-data (default-to 
+      { total-uptime-reports: u0, successful-connections: u0, failed-connections: u0, last-heartbeat: u0, sla-violations: u0 }
+      (map-get? node-performance { node-id: node-id })))
+  )
+    (asserts! (> (get expires-at access-data) stacks-block-height) err-expired)
+    (asserts! (is-none (map-get? user-reports { user: tx-sender, node-id: node-id, report-block: stacks-block-height })) err-already-reported)
+    
+    (map-set user-reports
+      { user: tx-sender, node-id: node-id, report-block: stacks-block-height }
+      { issue-type: (if success u1 u0) }
+    )
+    
+    (if success
+      (map-set node-performance
+        { node-id: node-id }
+        (merge performance-data { successful-connections: (+ (get successful-connections performance-data) u1) })
+      )
+      (map-set node-performance
+        { node-id: node-id }
+        (merge performance-data { failed-connections: (+ (get failed-connections performance-data) u1) })
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (claim-sla-refund (node-id principal))
+  (let (
+    (access-data (unwrap! (map-get? user-access { user: tx-sender, node-id: node-id }) err-not-found))
+    (performance-data (unwrap! (map-get? node-performance { node-id: node-id }) err-not-found))
+    (total-reports (+ (get successful-connections performance-data) (get failed-connections performance-data)))
+    (success-rate (if (> total-reports u0) (/ (* (get successful-connections performance-data) u100) total-reports) u100))
+    (refund-amount (/ (* (get paid-amount access-data) (var-get sla-refund-percentage)) u100))
+  )
+    (asserts! (< success-rate (var-get sla-uptime-threshold)) err-sla-violation)
+    (asserts! (> total-reports u5) err-insufficient-funds)
+    (asserts! (> (get expires-at access-data) stacks-block-height) err-expired)
+    
+    (try! (as-contract (stx-transfer? refund-amount tx-sender tx-sender)))
+    
+    (map-set node-performance
+      { node-id: node-id }
+      (merge performance-data { sla-violations: (+ (get sla-violations performance-data) u1) })
+    )
+    
+    (ok refund-amount)
+  )
+)
+
+(define-public (set-sla-threshold (new-threshold uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (and (>= new-threshold u50) (<= new-threshold u100)) err-invalid-amount)
+    (var-set sla-uptime-threshold new-threshold)
+    (ok true)
+  )
+)
+
+(define-read-only (get-node-performance (node-id principal))
+  (map-get? node-performance { node-id: node-id })
 )
